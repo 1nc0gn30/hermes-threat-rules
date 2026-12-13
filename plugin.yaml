@@ -1,0 +1,35 @@
+name: threat-rules
+version: 1.0.0
+manifest_version: 2
+api_version: 1
+description: Offline YARA/YARA-X and Sigma threat detection rule validator, SIEM query translator (Splunk SPL, Microsoft Sentinel KQL, Elastic Lucene, grep), and structured log event evaluator with opt-in local IOC watch observer.
+author: 1nc0gn30 (Zoth Studio)
+license: MIT
+homepage: https://github.com/1nc0gn30/hermes-threat-rules
+tags:
+  - security
+  - yara
+  - sigma
+  - siem
+  - detection-engineering
+  - threat-hunting
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - threat_validate_yara
+  - threat_validate_sigma
+  - threat_sigma_translate
+  - threat_eval_events
+provides_hooks:
+  - post_tool_call
+requires_env: []
+config_schema:
+  passive_ioc_watch:
+    type: boolean
+    default: false
+    description: "Opt-in passive post_tool_call observer that checks redacted tool-call previews against local keywords in plugin-data/threat-rules/watchlist.json and records match counts in matches.json. Never blocks."
+  max_events_per_eval:
+    type: integer
+    default: 500
+    minimum: 1
+    maximum: 5000
+    description: "Maximum number of structured log events evaluated per threat_eval_events call."
