@@ -6,7 +6,8 @@ VALIDATE_YARA = {
     "name": "threat_validate_yara",
     "description": (
         "Validate and lint a YARA or YARA-X detection rule offline. Checks rule headers, "
-        "modifiers, tags, balanced braces, meta/strings/condition sections, hex byte syntax, "
+        "reserved-keyword rule names, modifiers, duplicate string modifiers, standard module imports, "
+        "tags, balanced braces, meta/strings/condition sections, hex byte syntax, "
         "regex syntax, undefined string references, unused strings, and performance lints."
     ),
     "parameters": {
@@ -26,7 +27,8 @@ VALIDATE_SIGMA = {
     "description": (
         "Validate a Sigma detection rule (YAML string or JSON object/string) offline. "
         "Checks required fields (title, logsource, detection.condition), UUID id, status, "
-        "level, MITRE ATT&CK tag format, selection references in condition, and field modifiers."
+        "level, MITRE ATT&CK tag format with structured mitre_attack tactic/technique extraction, "
+        "selection references in condition, and field modifiers."
     ),
     "parameters": {
         "type": "object",
@@ -75,8 +77,9 @@ EVAL_EVENTS = {
     "description": (
         "Evaluate a Sigma detection rule offline against an array of structured JSON log event "
         "objects. Supports boolean logic (and, or, not, parentheses), quantifiers "
-        "(1 of selection*, all of them), and Sigma field modifiers (|contains, |startswith, "
-        "|endswith, |all, |re, |cased, |exists, |cidr, |gt/|gte/|lt/|lte)."
+        "(1 of selection*, all of them), Sigma field modifiers (|contains, |startswith, "
+        "|endswith, |all, |re, |cased, |exists, |cidr, |gt/|gte/|lt/|lte), and reports "
+        "unseen_fields coverage blind spots."
     ),
     "parameters": {
         "type": "object",

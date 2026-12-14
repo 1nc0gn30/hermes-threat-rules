@@ -8,6 +8,7 @@ from typing import Any
 from . import schemas, tools
 
 TOOLSET = "threat_rules"
+__version__ = tools.PLUGIN_VERSION
 
 
 def register(ctx: Any) -> None:
@@ -50,8 +51,8 @@ def register(ctx: Any) -> None:
         ctx.register_command(
             name="threat-rules",
             handler=tools.handle_slash_command,
-            description="Inspect Hermes Threat Rules status, SIEM translation targets, and help.",
-            args_hint="[status | targets | help]",
+            description="Inspect Hermes Threat Rules status, stats, SIEM targets, and help.",
+            args_hint="[status | stats | targets | help]",
         )
 
     if hasattr(ctx, "register_skill"):

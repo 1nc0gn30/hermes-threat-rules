@@ -857,7 +857,9 @@ def test_manifest_contract_parity():
     manifest = engine._parse_yaml_subset(manifest_text)
     assert isinstance(manifest, dict)
     assert manifest["name"] == "threat-rules"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.1.0"
+    assert tools.PLUGIN_VERSION == "1.1.0"
+    assert plugin.__version__ == "1.1.0"
     assert manifest["manifest_version"] == 2
     assert manifest["api_version"] == 1
     assert manifest["license"] == "MIT"
@@ -1372,3 +1374,529 @@ def test_corrupt_matches_json_recovers_cleanly_on_next_match(tmp_path, monkeypat
     assert saved["total_matches"] == 1
     assert saved["by_keyword"]["vssadmin"] == 1
     assert saved["by_tool"]["terminal"] == 1
+
+
+# ===========================================================================
+# 9. v1.1.0 ENHANCEMENTS: YARA-X LINTS, MITRE ATT&CK, UNSEEN_FIELDS, STATS,
+#    HOT-RELOAD, MULTI-PROFILE HERMES_HOME & MULTI-TOOL CONCURRENCY
+# ===========================================================================
+
+
+def test_yara_x_duplicate_string_modifiers_rejected():
+    dup_rule = """
+    rule Duplicate_String_Mods {
+        meta:
+            author = "analyst"
+            description = "Tests duplicate string modifiers rejected by YARA-X"
+        strings:
+            $a = "powershell_cmd" ascii ascii
+            $b = "mimikatz_str" nocase nocase
+            $c = "vssadmin_wide" wide wide
+            $h = { 4D 5A 90 00 } private private
+            $r = /encoded_payload/ii nocase nocase
+        condition:
+            any of them
+    }
+    """
+    res = json.loads(tools.validate_yara_tool({"rule": dup_rule}))
+    assert res["ok"] is True
+    assert res["valid"] is False
+    dup_errors = [e for e in res["errors"] if e["code"] == "DUPLICATE_STRING_MODIFIER"]
+    # 5 declarations: ascii, nocase, wide, private, regex inline 'ii' + regex trailing 'nocase' = 6 errors
+    assert len(dup_errors) == 6
+    messages = " ".join(e["message"] for e in dup_errors)
+    for mod in ("ascii", "nocase", "wide", "private"):
+        assert mod in messages
+
+    # Distinct modifiers on the same string remain valid
+    clean_rule = """
+    rule Clean_String_Mods {
+        meta:
+            author = "analyst"
+            description = "Distinct modifiers are valid in YARA-X"
+        strings:
+            $a = "powershell_cmd" ascii wide nocase fullword
+            $b = "encoded_blob" xor(0x01-0xff) ascii wide
+        condition:
+            $a or $b
+    }
+    """
+    clean_res = engine.validate_yara(clean_rule)
+    assert clean_res["valid"] is True
+    assert clean_res["errors"] == []
+
+
+def test_yara_x_standard_modules_and_unknown_module_warning():
+    standard_modules = (
+        "pe",
+        "elf",
+        "math",
+        "hash",
+        "vt",
+        "dotnet",
+        "console",
+        "cuckoo",
+        "magic",
+        "time",
+        "string",
+        "macho",
+        "dex",
+        "lnk",
+        "crx",
+    )
+    imports_block = "\n".join(f'import "{mod}"' for mod in standard_modules)
+    valid_rule = (
+        imports_block
+        + """
+    rule All_Standard_Modules {
+        meta:
+            author = "analyst"
+            description = "Validates all 15 standard YARA / YARA-X modules including vt"
+        strings:
+            $s = "suspicious_marker" ascii
+        condition:
+            $s
+    }
+    """
+    )
+    res_std = engine.validate_yara(valid_rule)
+    assert res_std["valid"] is True
+    assert res_std["errors"] == []
+    assert res_std["warnings"] == []
+    assert set(res_std["imports"]) == set(standard_modules)
+
+    unknown_rule = """
+    import "vt"
+    import "custom_telemetry_ext"
+    rule Unknown_Module_Check {
+        meta:
+            author = "analyst"
+            description = "Flags unknown YARA module import as warning"
+        strings:
+            $s = "suspicious_marker" ascii
+        condition:
+            $s
+    }
+    """
+    res_unk = json.loads(tools.validate_yara_tool({"rule": unknown_rule}))
+    assert res_unk["ok"] is True
+    assert res_unk["valid"] is True
+    assert res_unk["imports"] == ["vt", "custom_telemetry_ext"]
+    unk_warnings = [w for w in res_unk["warnings"] if w["code"] == "UNKNOWN_IMPORT_MODULE"]
+    assert len(unk_warnings) == 1
+    assert "custom_telemetry_ext" in unk_warnings[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "reserved_kw",
+    [
+        "condition",
+        "strings",
+        "meta",
+        "private",
+        "global",
+        "import",
+        "include",
+        "rule",
+        "and",
+        "or",
+        "not",
+        "true",
+        "false",
+        "all",
+        "any",
+        "of",
+        "them",
+        "for",
+        "in",
+        "filesize",
+        "entrypoint",
+        "defined",
+        "startswith",
+        "endswith",
+        "icontains",
+        "contains",
+        "matches",
+        "xor",
+        "base64",
+        "wide",
+        "ascii",
+        "nocase",
+        "fullword",
+    ],
+)
+def test_yara_x_reserved_keyword_rule_names_rejected(reserved_kw: str):
+    rule = (
+        f"rule {reserved_kw} {{\n"
+        '    meta:\n'
+        '        author = "analyst"\n'
+        '        description = "Reserved keyword rule name test"\n'
+        '    strings:\n'
+        '        $a = "suspicious_marker"\n'
+        '    condition:\n'
+        '        $a\n'
+        "}\n"
+    )
+    res = engine.validate_yara(rule)
+    assert res["valid"] is False
+    assert any(e["code"] == "INVALID_RULE_NAME" for e in res["errors"])
+
+
+def test_sigma_mitre_attack_extraction_tactics_techniques_subtechniques():
+    rule = {
+        "title": "PowerShell Defense Evasion & Execution",
+        "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "status": "stable",
+        "description": "Tests structured MITRE ATT&CK tactic, technique, and sub-technique parsing",
+        "author": "analyst",
+        "level": "high",
+        "logsource": {"category": "process_creation", "product": "windows"},
+        "detection": {
+            "selection": {"CommandLine|contains": "bypass"},
+            "condition": "selection",
+        },
+        "tags": [
+            "attack.execution",
+            "attack.defense-evasion",
+            "attack.privilege_escalation",
+            "attack.defense_evasion",
+            "attack.t1059.001",
+            "attack.t1059",
+            "attack.t1059.001",
+            "attack.g0007",
+            "cve.2024-1234",
+        ],
+    }
+    res = json.loads(tools.validate_sigma_tool({"rule": rule}))
+    assert res["ok"] is True
+    assert res["valid"] is True
+    assert res["errors"] == []
+    assert res["mitre_attack"] == {
+        "tactics": ["defense-evasion", "execution", "privilege-escalation"],
+        "techniques": ["T1059", "T1059.001"],
+    }
+
+    # No tags -> empty mitre_attack arrays
+    no_tags_rule = {
+        "title": "No Tags Rule",
+        "description": "No tags",
+        "author": "analyst",
+        "level": "low",
+        "logsource": {"product": "linux"},
+        "detection": {"selection": {"User": "root"}, "condition": "selection"},
+    }
+    res_empty = engine.validate_sigma(no_tags_rule)
+    assert res_empty["valid"] is True
+    assert res_empty["mitre_attack"] == {"tactics": [], "techniques": []}
+
+    # Invalid ATT&CK tags are excluded from mitre_attack and flagged as errors
+    invalid_tags_rule = {
+        **no_tags_rule,
+        "tags": ["attack.T1059", "attack.not_a_real_tactic", "attack.impact", "attack.t1490"],
+    }
+    res_inv = engine.validate_sigma(invalid_tags_rule)
+    assert res_inv["valid"] is False
+    assert res_inv["mitre_attack"] == {"tactics": ["impact"], "techniques": ["T1490"]}
+
+    # Parse error still includes empty mitre_attack structure
+    res_parse_err = engine.validate_sigma("{bad json")
+    assert res_parse_err["valid"] is False
+    assert res_parse_err["mitre_attack"] == {"tactics": [], "techniques": []}
+
+
+def test_eval_sigma_events_unseen_fields_blind_spot_reporting():
+    rule = {
+        "title": "Multi-Field Coverage Rule",
+        "logsource": {"category": "process_creation", "product": "windows"},
+        "detection": {
+            "sel_proc": {
+                "Image|endswith": "\\powershell.exe",
+                "CommandLine|contains": "-enc",
+            },
+            "sel_alt": [
+                {"ParentImage|endswith": "\\cmd.exe"},
+                {"network.dst_ip|cidr": "10.0.0.0/8"},
+            ],
+            "filter_user": {
+                "User|startswith": "NT AUTHORITY\\",
+            },
+            "condition": "(sel_proc or sel_alt) and not filter_user",
+        },
+    }
+
+    # Events include Image, commandline (case-insensitive), and nested network.dst_ip,
+    # but NEVER include ParentImage or User -> reported in sorted unseen_fields.
+    partial_events = [
+        {
+            "Image": "C:\\Windows\\System32\\powershell.exe",
+            "commandline": "powershell -enc AAAA",
+        },
+        {
+            "Image": "C:\\Windows\\System32\\cmd.exe",
+            "network": {"dst_ip": "10.1.2.3"},
+        },
+    ]
+    res = json.loads(tools.eval_events_tool({"rule": rule, "events": partial_events}))
+    assert res["ok"] is True
+    assert res["evaluated_count"] == 2
+    assert res["matched_indices"] == [0, 1]
+    assert res["unseen_fields"] == ["ParentImage", "User"]
+
+    # When every detection field appears across evaluated events, unseen_fields is empty
+    full_events = [
+        {
+            "Image": "C:\\Windows\\System32\\powershell.exe",
+            "CommandLine": "powershell -enc AAAA",
+            "ParentImage": "C:\\Windows\\System32\\explorer.exe",
+            "User": "CORP\\alice",
+            "network": {"dst_ip": "192.0.2.1"},
+        }
+    ]
+    res_full = engine.eval_sigma_events(rule, full_events)
+    assert res_full["ok"] is True
+    assert res_full["unseen_fields"] == []
+
+    # Empty events list reports all detection fields as unseen (sorted)
+    res_none = engine.eval_sigma_events(rule, [])
+    assert res_none["ok"] is True
+    assert res_none["unseen_fields"] == [
+        "CommandLine",
+        "Image",
+        "ParentImage",
+        "User",
+        "network.dst_ip",
+    ]
+
+    # Keyword-only rule has no named fields -> unseen_fields is empty
+    kw_rule = {
+        "title": "Keyword Only",
+        "logsource": {"product": "linux"},
+        "detection": {"sel": ["mimikatz", "vssadmin"], "condition": "sel"},
+    }
+    res_kw = engine.eval_sigma_events(kw_rule, [{"msg": "clean log"}])
+    assert res_kw["ok"] is True
+    assert res_kw["unseen_fields"] == []
+
+
+def test_slash_command_stats_read_only_and_hook_counters(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ctx = StubContext({"passive_ioc_watch": False, "max_events_per_eval": 300})
+    tools.bind_ctx(ctx)
+
+    out_fresh = tools.handle_slash_command("stats")
+    assert f"v{tools.PLUGIN_VERSION}" in out_fresh
+    for dialect in ("splunk", "kql", "lucene", "grep"):
+        assert dialect in out_fresh
+    assert "duplicate string modifiers" in out_fresh
+    assert "MITRE ATT&CK" in out_fresh
+    assert "unseen_fields" in out_fresh
+    assert "max_events_per_eval=300" in out_fresh
+    assert "calls=0" in out_fresh
+    assert "total_matches=0" in out_fresh
+    # Strictly read-only on fresh HERMES_HOME: no plugin-data dir created
+    assert not (tmp_path / "plugin-data").exists()
+
+    # Disabled hook call increments skipped_disabled without touching disk
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "vssadmin"}, result="ok")
+    assert not (tmp_path / "plugin-data").exists()
+    out_after_disabled = tools.handle_slash_command("stats")
+    assert "calls=1" in out_after_disabled
+    assert "skipped_disabled=1" in out_after_disabled
+
+    # Enable passive watch with watchlist, run self-tool and external match
+    data_dir = tmp_path / "plugin-data" / "threat-rules"
+    data_dir.mkdir(parents=True)
+    (data_dir / "watchlist.json").write_text(
+        json.dumps({"keywords": ["vssadmin"]}), encoding="utf-8"
+    )
+    tools.bind_ctx(StubContext({"passive_ioc_watch": True}))
+    tools.on_post_tool_call(tool_name="threat_validate_yara", args={"rule": "vssadmin"}, result="ok")
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "vssadmin list"}, result="ok")
+
+    out_after_match = tools.handle_slash_command("stats")
+    assert "calls=3" in out_after_match
+    assert "scanned=1" in out_after_match
+    assert "skipped_self=1" in out_after_match
+    assert "matches_recorded=1" in out_after_match
+    assert "total_matches=1" in out_after_match
+    assert "watchlist=1/" in out_after_match
+
+    # Help and unknown subcommand advertise stats
+    assert "/threat-rules stats" in tools.handle_slash_command("help")
+    assert "stats" in tools.handle_slash_command("nonexistent")
+
+
+def test_hot_reload_lifecycle_register_unload_register(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data_dir = tmp_path / "plugin-data" / "threat-rules"
+    data_dir.mkdir(parents=True)
+    (data_dir / "watchlist.json").write_text(
+        json.dumps({"keywords": ["vssadmin"]}), encoding="utf-8"
+    )
+
+    # First registration cycle
+    ctx1 = StubContext({"passive_ioc_watch": True, "max_events_per_eval": 12})
+    plugin.register(ctx1)
+    assert tools._bound_ctx is ctx1
+    assert tools._is_passive_watch_enabled() is True
+    assert tools._get_max_events_config() == 12
+    assert "stats" in ctx1.commands["threat-rules"]["args_hint"]
+
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "vssadmin delete"}, result="ok")
+    assert tools._snapshot_hook_stats()["matches_recorded"] == 1
+
+    # Unload releases context and resets session hook stats
+    assert len(ctx1.unload_callbacks) == 1
+    ctx1.unload_callbacks[0]()
+    assert tools._bound_ctx is None
+    assert tools._is_passive_watch_enabled() is False
+    assert tools._get_max_events_config() == engine.DEFAULT_MAX_EVENTS
+    assert tools._snapshot_hook_stats()["calls_total"] == 0
+    assert tools._snapshot_hook_stats()["matches_recorded"] == 0
+
+    # Tools continue operating offline cleanly even while unloaded
+    unloaded_yara = json.loads(
+        tools.validate_yara_tool({"rule": 'rule Unloaded_OK { condition: true }'})
+    )
+    assert unloaded_yara["ok"] is True
+    assert unloaded_yara["valid"] is True
+
+    # Second registration cycle (hot reload) with new config
+    ctx2 = StubContext({"passive_ioc_watch": False, "max_events_per_eval": 42})
+    plugin.register(ctx2)
+    assert tools._bound_ctx is ctx2
+    assert set(ctx2.tools.keys()) == set(tools.SELF_TOOLS)
+    assert tools._is_passive_watch_enabled() is False
+    assert tools._get_max_events_config() == 42
+    assert "max_events_per_eval=42" in tools.handle_slash_command("stats")
+
+    # Clean second unload
+    ctx2.unload_callbacks[0]()
+    assert tools._bound_ctx is None
+
+
+def test_multi_profile_hermes_home_switching_isolation(tmp_path, monkeypatch):
+    profile_a = tmp_path / "profile_a"
+    profile_b = tmp_path / "profile_b"
+    dir_a = profile_a / "plugin-data" / "threat-rules"
+    dir_b = profile_b / "plugin-data" / "threat-rules"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+
+    (dir_a / "watchlist.json").write_text(
+        json.dumps({"keywords": ["alpha_ioc"]}), encoding="utf-8"
+    )
+    (dir_b / "watchlist.json").write_text(
+        json.dumps({"keywords": ["beta_ioc"]}), encoding="utf-8"
+    )
+
+    ctx = StubContext({"passive_ioc_watch": True})
+    plugin.register(ctx)
+
+    # Active profile A: matches alpha_ioc, ignores beta_ioc
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "run alpha_ioc"}, result="ok")
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "run beta_ioc"}, result="ok")
+    assert (dir_a / "matches.json").is_file()
+    assert not (dir_b / "matches.json").exists()
+    saved_a = json.loads((dir_a / "matches.json").read_text(encoding="utf-8"))
+    assert saved_a["total_matches"] == 1
+    assert saved_a["by_keyword"] == {"alpha_ioc": 1}
+
+    # Switch dynamically to profile B without reloading plugin: matches beta_ioc, ignores alpha_ioc
+    monkeypatch.setenv("HERMES_HOME", str(profile_b))
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "run alpha_ioc"}, result="ok")
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "run beta_ioc"}, result="ok")
+    tools.on_post_tool_call(tool_name="terminal", args={"cmd": "run beta_ioc"}, result="ok")
+    saved_b = json.loads((dir_b / "matches.json").read_text(encoding="utf-8"))
+    assert saved_b["total_matches"] == 2
+    assert saved_b["by_keyword"] == {"beta_ioc": 2}
+
+    # Profile A remains untouched and status/stats reflect active profile
+    saved_a_again = json.loads((dir_a / "matches.json").read_text(encoding="utf-8"))
+    assert saved_a_again["total_matches"] == 1
+    assert "total_matches=2" in tools.handle_slash_command("stats")
+
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    assert "total_matches=1" in tools.handle_slash_command("stats")
+    assert "Recorded passive matches: 1" in tools.handle_slash_command("status")
+
+
+def test_multi_tool_and_hook_thread_concurrency(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data_dir = tmp_path / "plugin-data" / "threat-rules"
+    data_dir.mkdir(parents=True)
+    (data_dir / "watchlist.json").write_text(
+        json.dumps({"keywords": ["concurrent_marker"]}), encoding="utf-8"
+    )
+
+    ctx = StubContext({"passive_ioc_watch": True, "max_events_per_eval": 100})
+    plugin.register(ctx)
+
+    yara_rule = (
+        'import "vt"\n'
+        "rule Concurrent_Rule {\n"
+        '    meta:\n        author = "sec"\n        description = "Thread safety test"\n'
+        '    strings:\n        $s = "suspicious_marker" ascii\n'
+        "    condition:\n        $s\n"
+        "}\n"
+    )
+    errors: list[Exception] = []
+
+    def worker(tid: int) -> None:
+        try:
+            for step in range(4):
+                yr = json.loads(tools.validate_yara_tool({"rule": yara_rule}))
+                assert yr["ok"] is True and yr["valid"] is True
+
+                sg = json.loads(tools.validate_sigma_tool({"rule": SAMPLE_SIGMA_YAML}))
+                assert sg["ok"] is True and sg["valid"] is True
+                assert sg["mitre_attack"] == {
+                    "tactics": ["execution"],
+                    "techniques": ["T1059.001"],
+                }
+
+                tr = json.loads(
+                    tools.sigma_translate_tool({"rule": TRANSLATION_RULE, "target": "kql"})
+                )
+                assert tr["ok"] is True and "DeviceProcessEvents" in tr["query"]
+
+                ev = json.loads(
+                    tools.eval_events_tool(
+                        {
+                            "rule": TRANSLATION_RULE,
+                            "events": [
+                                {
+                                    "Image": "C:\\Windows\\System32\\powershell.exe",
+                                    "CommandLine": "powershell -enc AAAA bypass",
+                                }
+                            ],
+                        }
+                    )
+                )
+                assert ev["ok"] is True
+                assert ev["matched_indices"] == [0]
+                assert ev["unseen_fields"] == ["User"]
+
+                stats_out = tools.handle_slash_command("stats")
+                assert "SIEM targets (4):" in stats_out
+
+                tools.on_post_tool_call(
+                    tool_name="terminal",
+                    args={"cmd": f"concurrent_marker {tid}-{step}"},
+                    result="ok",
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    saved = json.loads((data_dir / "matches.json").read_text(encoding="utf-8"))
+    assert saved["total_matches"] == 48
+    assert saved["by_keyword"]["concurrent_marker"] == 48
+    assert tools._snapshot_hook_stats()["matches_recorded"] == 48

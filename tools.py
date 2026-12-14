@@ -21,7 +21,7 @@ except ImportError:
 from . import engine
 
 PLUGIN_NAME = "threat-rules"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 SELF_TOOLS = frozenset(
     {
         "threat_validate_yara",
@@ -112,16 +112,38 @@ _STATE_LOCK = threading.Lock()
 _bound_ctx: Any = None
 
 
+def _empty_hook_stats() -> dict[str, int]:
+    return {
+        "calls_total": 0,
+        "calls_scanned": 0,
+        "calls_skipped_disabled": 0,
+        "calls_skipped_self": 0,
+        "matches_recorded": 0,
+    }
+
+
+_hook_stats: dict[str, int] = _empty_hook_stats()
+
+
+def _snapshot_hook_stats() -> dict[str, int]:
+    with _STATE_LOCK:
+        return dict(_hook_stats)
+
+
 def bind_ctx(ctx: Any) -> None:
     """Bind the active PluginContext for config and redaction helpers."""
     global _bound_ctx
-    _bound_ctx = ctx
+    with _STATE_LOCK:
+        _bound_ctx = ctx
 
 
 def unbind_ctx() -> None:
-    """Release the bound PluginContext on plugin unload."""
+    """Release the bound PluginContext and reset session hook counters on plugin unload."""
     global _bound_ctx
-    _bound_ctx = None
+    with _STATE_LOCK:
+        _bound_ctx = None
+        _hook_stats.clear()
+        _hook_stats.update(_empty_hook_stats())
 
 
 def _get_config(key: str, default: Any) -> Any:
@@ -637,14 +659,26 @@ def on_post_tool_call(
     """Opt-in passive IOC keyword observer. Never blocks, never mutates tool results."""
     try:
         if not _is_passive_watch_enabled():
+            with _STATE_LOCK:
+                _hook_stats["calls_total"] += 1
+                _hook_stats["calls_skipped_disabled"] += 1
             return None
         clean_tool = _CONTROL_CHAR_RE.sub("", str(tool_name or "")).strip()[:128]
         if not clean_tool or clean_tool in SELF_TOOLS:
+            with _STATE_LOCK:
+                _hook_stats["calls_total"] += 1
+                _hook_stats["calls_skipped_self"] += 1
             return None
 
         watchlist = _load_watchlist_keywords()
         if not watchlist:
+            with _STATE_LOCK:
+                _hook_stats["calls_total"] += 1
             return None
+
+        with _STATE_LOCK:
+            _hook_stats["calls_total"] += 1
+            _hook_stats["calls_scanned"] += 1
 
         # Assemble bounded preview without materializing large args/results,
         # and redact BEFORE keyword check or persistence.
@@ -694,6 +728,7 @@ def on_post_tool_call(
             )
             state["recent"] = recent[-_MAX_RECENT_MATCHES:]
             _atomic_write_json(matches_path, state)
+            _hook_stats["matches_recorded"] += len(matched_labels)
         return None
     except Exception:
         return None
@@ -705,9 +740,63 @@ def on_post_tool_call(
 
 
 def handle_slash_command(raw_args: Any = "", **kwargs: Any) -> str:
-    """In-session `/threat-rules [status | targets | help]` slash command handler."""
+    """In-session `/threat-rules [status | stats | targets | help]` slash command handler."""
     raw_text = str(raw_args or "").strip()
     sub = raw_text.lower().split()[0] if raw_text else "status"
+
+    if sub == "stats":
+        watch_on = _is_passive_watch_enabled()
+        max_events = _get_max_events_config()
+        watchlist = _load_watchlist_keywords()
+        matches = _load_matches_state()
+        hook_stats = _snapshot_hook_stats()
+        try:
+            _resolve_data_dir(create=False)
+            data_dir_status = "ready (read-only; no files created)"
+        except (OSError, PermissionError):
+            data_dir_status = "unavailable (unsafe symlink path)"
+        targets_line = ", ".join(engine.SUPPORTED_TARGETS)
+        yara_modules_count = len(engine.YARA_STANDARD_MODULES)
+        sigma_mods_count = len(engine.SIGMA_MODIFIERS)
+        last_match = matches["last_match_at"] or "none"
+        return "\n".join(
+            [
+                f"Hermes Threat Rules v{PLUGIN_VERSION} — Stats & Capabilities",
+                f"  • SIEM targets ({len(engine.SUPPORTED_TARGETS)}): {targets_line}",
+                (
+                    "  • YARA / YARA-X lints: structural sections, hex/jump/regex syntax, "
+                    "ReDoS risk, <4-byte strings, duplicate string modifiers, reserved-keyword "
+                    f"rule names, {yara_modules_count} standard modules"
+                ),
+                (
+                    "  • Sigma lints & eval: schema/UUID/level/status, MITRE ATT&CK tactic/technique "
+                    f"extraction, {sigma_mods_count} field modifiers, static ReDoS guard, "
+                    "YAML alias bomb guard, unseen_fields coverage reporting"
+                ),
+                (
+                    f"  • Evaluation bounds: max_rule_bytes={engine.MAX_RULE_BYTES}, "
+                    f"max_events_per_eval={max_events} (cap {engine.MAX_EVENTS_CAP}), "
+                    f"condition_depth_cap={engine.MAX_CONDITION_DEPTH}"
+                ),
+                f"  • Passive IOC watch (post_tool_call): {'enabled' if watch_on else 'disabled (opt-in)'}",
+                (
+                    f"  • Session hook counters: calls={hook_stats['calls_total']}, "
+                    f"scanned={hook_stats['calls_scanned']}, "
+                    f"skipped_disabled={hook_stats['calls_skipped_disabled']}, "
+                    f"skipped_self={hook_stats['calls_skipped_self']}, "
+                    f"matches_recorded={hook_stats['matches_recorded']}"
+                ),
+                (
+                    f"  • Persisted local counters: total_matches={matches['total_matches']}, "
+                    f"tracked_keywords={len(matches['by_keyword'])}/{_MAX_TRACKED_KEYS}, "
+                    f"tracked_tools={len(matches['by_tool'])}/{_MAX_TRACKED_KEYS}, "
+                    f"recent={len(matches['recent'])}/{_MAX_RECENT_MATCHES}, "
+                    f"watchlist={len(watchlist)}/{_MAX_WATCHLIST_KEYWORDS}, "
+                    f"last_match_at={last_match}"
+                ),
+                f"  • Local data store: {data_dir_status}",
+            ]
+        )
 
     if sub == "targets":
         return "\n".join(
@@ -736,6 +825,7 @@ def handle_slash_command(raw_args: Any = "", **kwargs: Any) -> str:
                 "",
                 "Slash command usage:",
                 "  /threat-rules status   — Show config, watchlist count, and passive match counts",
+                "  /threat-rules stats    — Show SIEM targets, YARA-X/Sigma lint capabilities, and hook counters",
                 "  /threat-rules targets  — List SIEM translation targets and Sigma modifiers",
                 "  /threat-rules help     — Show this help message",
                 "",
@@ -766,5 +856,5 @@ def handle_slash_command(raw_args: Any = "", **kwargs: Any) -> str:
         )
 
     return (
-        f"Unknown subcommand {sub!r}. Usage: /threat-rules [status | targets | help]"
+        f"Unknown subcommand {sub!r}. Usage: /threat-rules [status | stats | targets | help]"
     )

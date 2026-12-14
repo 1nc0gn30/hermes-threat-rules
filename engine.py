@@ -133,6 +133,7 @@ _YARA_STANDARD_MODULES = frozenset(
         "macho",
         "hash",
         "math",
+        "vt",
         "dotnet",
         "time",
         "console",
@@ -144,6 +145,8 @@ _YARA_STANDARD_MODULES = frozenset(
         "dex",
     }
 )
+YARA_STANDARD_MODULES = _YARA_STANDARD_MODULES
+YARA_KEYWORDS = _YARA_KEYWORDS
 
 _YARA_TEXT_MODIFIERS = frozenset(
     {"nocase", "wide", "ascii", "fullword", "private", "xor", "base64", "base64wide"}
@@ -179,6 +182,7 @@ _SIGMA_STATUSES = frozenset({"experimental", "test", "stable", "deprecated", "un
 _SIGMA_LEVELS = frozenset({"informational", "low", "medium", "high", "critical"})
 _SIGMA_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$")
 _ATTACK_TECHNIQUE_RE = re.compile(r"^attack\.(?:t\d{4}(?:\.\d{3})?|[gsm]\d{4})$")
+_ATTACK_TECHNIQUE_ID_RE = re.compile(r"^attack\.(t\d{4}(?:\.\d{3})?)$")
 _ATTACK_TACTICS = frozenset(
     {
         "attack.reconnaissance",
@@ -231,6 +235,7 @@ _SIGMA_MODIFIERS = frozenset(
         "expand",
     }
 )
+SIGMA_MODIFIERS = _SIGMA_MODIFIERS
 _LOGSOURCE_STANDARD_KEYS = frozenset({"category", "product", "service", "definition"})
 
 # ---------------------------------------------------------------------------
@@ -1866,6 +1871,8 @@ def _consume_yara_modifiers(
 ) -> tuple[list[str], int]:
     """Consume trailing string modifiers up to the next `$` declaration or end of section."""
     mods: list[str] = []
+    seen_mods: set[str] = set()
+    reported_dup_mods: set[str] = set()
     pos = start_pos
     n = len(section_text)
     while pos < n:
@@ -1910,6 +1917,19 @@ def _consume_yara_modifiers(
                 }
             )
             continue
+        if mod_name in seen_mods:
+            if mod_name not in reported_dup_mods:
+                reported_dup_mods.add(mod_name)
+                errors.append(
+                    {
+                        "code": "DUPLICATE_STRING_MODIFIER",
+                        "message": f"String {str_id} repeats modifier {mod_name!r} (rejected by YARA-X).",
+                        "line": line,
+                        "rule": rule_name,
+                    }
+                )
+            continue
+        seen_mods.add(mod_name)
         mods.append(mod_name)
 
     if "nocase" in mods and ("xor" in mods or "base64" in mods or "base64wide" in mods):
@@ -2134,6 +2154,16 @@ def _parse_yara_strings_section(
                         {
                             "code": "INVALID_REGEX_FLAG",
                             "message": f"Regex {str_id} has unsupported flag(s) {''.join(bad_flags)!r} (allowed: i, s).",
+                            "line": line,
+                            "rule": rule_name,
+                        }
+                    )
+                if len(flags_str) != len(set(flags_str)):
+                    dup_flags = sorted({f for f in flags_str if flags_str.count(f) > 1})
+                    errors.append(
+                        {
+                            "code": "DUPLICATE_STRING_MODIFIER",
+                            "message": f"Regex {str_id} repeats inline flag(s) {''.join(dup_flags)!r} (rejected by YARA-X).",
                             "line": line,
                             "rule": rule_name,
                         }
@@ -2510,7 +2540,7 @@ def validate_yara(rule_text: str) -> dict[str, Any]:
                     warnings.append(
                         {
                             "code": "UNKNOWN_IMPORT_MODULE",
-                            "message": f"Non-standard YARA module import {target!r}.",
+                            "message": f"Unknown YARA/YARA-X module import {target!r} (not in standard module list).",
                             "line": line_index.line_at(pos),
                             "rule": None,
                         }
@@ -3075,6 +3105,25 @@ def _validate_selection_modifiers(
                 )
 
 
+def _extract_mitre_attack(tags: list[str]) -> dict[str, list[str]]:
+    """Extract sorted, deduplicated MITRE ATT&CK tactics and techniques from Sigma tags."""
+    tactics: set[str] = set()
+    techniques: set[str] = set()
+    for tag in tags:
+        if not isinstance(tag, str) or not _SIGMA_TAG_RE.fullmatch(tag):
+            continue
+        if tag in _ATTACK_TACTICS:
+            tactics.add(tag[len("attack.") :].replace("_", "-"))
+        else:
+            m = _ATTACK_TECHNIQUE_ID_RE.fullmatch(tag)
+            if m:
+                techniques.add(m.group(1).upper())
+    return {
+        "tactics": sorted(tactics),
+        "techniques": sorted(techniques),
+    }
+
+
 def _validate_parsed_sigma(rule: dict[str, Any]) -> dict[str, Any]:
     """Validate an already-parsed Sigma rule dictionary."""
     errors: list[dict[str, Any]] = []
@@ -3252,6 +3301,8 @@ def _validate_parsed_sigma(rule: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
 
+    mitre_attack = _extract_mitre_attack(normalized_tags)
+
     return {
         "valid": len(errors) == 0,
         "title": title if isinstance(title, str) else None,
@@ -3260,6 +3311,7 @@ def _validate_parsed_sigma(rule: dict[str, Any]) -> dict[str, Any]:
         "level": level if isinstance(level, str) else None,
         "logsource": logsource if isinstance(logsource, dict) else None,
         "tags": normalized_tags,
+        "mitre_attack": mitre_attack,
         "selections": selections,
         "condition": condition,
         "errors": errors,
@@ -3279,6 +3331,7 @@ def validate_sigma(rule_input: Any) -> dict[str, Any]:
             "level": None,
             "logsource": None,
             "tags": [],
+            "mitre_attack": {"tactics": [], "techniques": []},
             "selections": [],
             "condition": None,
             "errors": [{"code": "PARSE_ERROR", "message": parse_err or "Could not parse Sigma rule."}],
@@ -3916,6 +3969,28 @@ def _eval_ast(node: Any, sel_results: dict[str, bool], selection_names: list[str
     return False
 
 
+def _collect_detection_fields(
+    detection: dict[str, Any], selection_names: list[str]
+) -> list[str]:
+    """Collect sorted unique Sigma detection field names across all selections."""
+    fields: set[str] = set()
+    for sel_name in selection_names:
+        sel_val = detection.get(sel_name)
+        mappings: list[dict[str, Any]] = []
+        if isinstance(sel_val, dict):
+            mappings.append(sel_val)
+        elif isinstance(sel_val, list):
+            for entry in sel_val:
+                if isinstance(entry, dict):
+                    mappings.append(entry)
+        for mapping in mappings:
+            for raw_key in mapping.keys():
+                field = str(raw_key).split("|")[0]
+                if field:
+                    fields.add(field)
+    return sorted(fields)
+
+
 def eval_sigma_events(
     rule_input: Any,
     events: Any,
@@ -3975,11 +4050,16 @@ def eval_sigma_events(
     matched_indices: list[int] = []
     matches: list[dict[str, Any]] = []
     skipped_non_dicts = 0
+    detection_fields = _collect_detection_fields(detection, selection_names)
+    seen_fields: set[str] = set()
 
     for idx, ev in enumerate(slice_events):
         if not isinstance(ev, dict):
             skipped_non_dicts += 1
             continue
+        for field in detection_fields:
+            if field not in seen_fields and _lookup_event_field(ev, field) is not _MISSING:
+                seen_fields.add(field)
         sel_results = {name: _eval_selection(ev, detection[name]) for name in selection_names}
         is_match = any(_eval_ast(ast, sel_results, selection_names) for ast in asts)
         if is_match:
@@ -3990,6 +4070,8 @@ def eval_sigma_events(
                     "matched_selections": [name for name, hit in sel_results.items() if hit],
                 }
             )
+
+    unseen_fields = sorted(f for f in detection_fields if f not in seen_fields)
 
     if skipped_non_dicts:
         warnings.append(f"Skipped {skipped_non_dicts} non-object entry(ies) in events array.")
@@ -4011,5 +4093,6 @@ def eval_sigma_events(
         "matched_count": len(matched_indices),
         "matched_indices": matched_indices,
         "matches": matches,
+        "unseen_fields": unseen_fields,
         "warnings": warnings,
     }

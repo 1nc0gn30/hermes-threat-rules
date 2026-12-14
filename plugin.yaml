@@ -1,9 +1,9 @@
 name: threat-rules
-version: 1.0.0
+version: 1.1.0
 manifest_version: 2
 api_version: 1
 description: Offline YARA/YARA-X and Sigma threat detection rule validator, SIEM query translator (Splunk SPL, Microsoft Sentinel KQL, Elastic Lucene, grep), and structured log event evaluator with opt-in local IOC watch observer.
-author: 1nc0gn30 (Zoth Studio)
+author: Neal Frazier Tech (1nc0gn30)
 license: MIT
 homepage: https://github.com/1nc0gn30/hermes-threat-rules
 tags:
