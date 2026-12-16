@@ -21,7 +21,7 @@ except ImportError:
 from . import engine
 
 PLUGIN_NAME = "threat-rules"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 SELF_TOOLS = frozenset(
     {
         "threat_validate_yara",
@@ -621,8 +621,26 @@ def eval_events_tool(args: dict[str, Any], **kwargs: Any) -> str:
             return _err_json("INVALID_EVENTS", "Parameter 'events' must be an array of JSON event objects.")
         include_events = _coerce_bool(args.get("include_events", False), default=False)
         max_events = _get_max_events_config()
+        timeout_ms = engine._clamp_int(
+            args.get("timeout_ms"),
+            engine.DEFAULT_EVAL_BUDGET_MS,
+            engine.MIN_EVAL_BUDGET_MS,
+            engine.MAX_EVAL_BUDGET_MS,
+        )
+        match_timeout_ms = engine._clamp_int(
+            args.get("match_timeout_ms"),
+            engine.DEFAULT_REGEX_MATCH_TIMEOUT_MS,
+            engine.MIN_REGEX_MATCH_TIMEOUT_MS,
+            engine.MAX_REGEX_MATCH_TIMEOUT_MS,
+        )
 
-        evaluated = engine.eval_sigma_events(args["rule"], events, max_events=max_events)
+        evaluated = engine.eval_sigma_events(
+            args["rule"],
+            events,
+            max_events=max_events,
+            timeout_ms=timeout_ms,
+            match_timeout_ms=match_timeout_ms,
+        )
         if not evaluated.get("ok"):
             extra: dict[str, Any] = {}
             if "validation_errors" in evaluated:
@@ -770,13 +788,17 @@ def handle_slash_command(raw_args: Any = "", **kwargs: Any) -> str:
                 ),
                 (
                     "  • Sigma lints & eval: schema/UUID/level/status, MITRE ATT&CK tactic/technique "
-                    f"extraction, {sigma_mods_count} field modifiers, static ReDoS guard, "
-                    "YAML alias bomb guard, unseen_fields coverage reporting"
+                    f"extraction, {sigma_mods_count} field modifiers, static ReDoS guard + "
+                    "isolated timeout regex worker, YAML alias bomb guard, unseen_fields coverage reporting"
                 ),
                 (
                     f"  • Evaluation bounds: max_rule_bytes={engine.MAX_RULE_BYTES}, "
                     f"max_events_per_eval={max_events} (cap {engine.MAX_EVENTS_CAP}), "
-                    f"condition_depth_cap={engine.MAX_CONDITION_DEPTH}"
+                    f"condition_depth_cap={engine.MAX_CONDITION_DEPTH}, "
+                    f"eval_budget_ms={engine.DEFAULT_EVAL_BUDGET_MS} "
+                    f"({engine.MIN_EVAL_BUDGET_MS}..{engine.MAX_EVAL_BUDGET_MS}), "
+                    f"regex_match_timeout_ms={engine.DEFAULT_REGEX_MATCH_TIMEOUT_MS} "
+                    f"({engine.MIN_REGEX_MATCH_TIMEOUT_MS}..{engine.MAX_REGEX_MATCH_TIMEOUT_MS})"
                 ),
                 f"  • Passive IOC watch (post_tool_call): {'enabled' if watch_on else 'disabled (opt-in)'}",
                 (

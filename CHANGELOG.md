@@ -4,6 +4,28 @@ All notable changes to `hermes-threat-rules` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-16
+
+### Security & Hardening
+- **Isolated, separately terminable regex worker (`_regex_worker.py`):**
+  - Tool-supplied Sigma `|re` patterns no longer call `re.search` inside the Hermes gateway process.
+  - Added standalone stdlib-only `_regex_worker.py` (`json`, `re`, `sys` only; zero network or file I/O; bounded 256-entry compiled pattern cache; line-delimited JSON stdin/stdout protocol).
+  - Lazily spawned as `python -I -B _regex_worker.py` with a minimal scrubbed environment (`_minimal_worker_env()`, stripping host credentials/secrets) ONLY when a Sigma `|re` predicate is evaluated; non-`|re` rules spawn zero subprocesses.
+  - On match timeout, the worker process group is terminated immediately (`SIGKILL` on POSIX with `proc.kill()` fallback; `proc.kill()` on Windows) and reaped with zero zombie/leaked child processes, and the timed-out `(pattern, flags)` pair is skipped for remaining events in that evaluation.
+- **Per-match timeout & total evaluation wall-clock budget (`eval_sigma_events` / `threat_eval_events`):**
+  - Added optional `timeout_ms` (total evaluation budget across all events: default `2000 ms`, clamped to `50..5000 ms`) and `match_timeout_ms` (per-match regex timeout: default `250 ms`, clamped to `25..2000 ms`) tool parameters in `schemas.py` and `tools.py`.
+  - Enforced total evaluation budget checks before every event (including non-`|re` rules) and before every regex match, plus `MAX_REGEX_TIMEOUTS_PER_EVAL = 3`.
+  - Added structured budget and timeout response fields to `eval_sigma_events`: `timed_out`, `budget_exceeded`, `regex_timeouts`, `evaluated_events`, `skipped_events`, `budget_ms`, `match_timeout_ms`, and `elapsed_ms`, while preserving all existing response fields.
+- **Static ReDoS pre-filter tightening (`_check_regex_safety`):**
+  - Added explicit rejection for conditional backreferences (`(?(`) and nullable quantified alternation branches (e.g. `(a|b?)+`) as fast first-line pre-filtering alongside hard worker timeouts.
+
+### Changed
+- Updated `README.md`, `SECURITY.md`, `skills/threat-rules/SKILL.md`, and `/threat-rules stats` to transparently disclose the isolated `_regex_worker.py` subprocess, environment scrubbing, per-match timeout, and total evaluation budget bounds.
+- Bumped plugin version to `1.2.0` across `plugin.yaml`, `tools.py`, `__init__.py`, `README.md`, `SECURITY.md`, and `CHANGELOG.md`.
+
+### Tests
+- Added regression tests covering hard catastrophic-backtracking regex timeouts and zero leaked/zombie worker processes, total evaluation budget exhaustion across 40 events, `MAX_REGEX_TIMEOUTS_PER_EVAL` enforcement, concurrent & post-timeout gateway responsiveness, zero worker spawns and budget enforcement for non-`|re` rules, worker environment secret scrubbing, and tool timeout parameter clamping.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

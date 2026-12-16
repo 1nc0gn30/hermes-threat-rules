@@ -78,7 +78,8 @@ EVAL_EVENTS = {
         "Evaluate a Sigma detection rule offline against an array of structured JSON log event "
         "objects. Supports boolean logic (and, or, not, parentheses), quantifiers "
         "(1 of selection*, all of them), Sigma field modifiers (|contains, |startswith, "
-        "|endswith, |all, |re, |cased, |exists, |cidr, |gt/|gte/|lt/|lte), and reports "
+        "|endswith, |all, |re, |cased, |exists, |cidr, |gt/|gte/|lt/|lte), bounded total "
+        "evaluation budgets, isolated timeout-protected |re regex execution, and "
         "unseen_fields coverage blind spots."
     ),
     "parameters": {
@@ -101,6 +102,24 @@ EVAL_EVENTS = {
                 "description": (
                     "When true, include redacted compact snapshots of matched events in the response "
                     "(default: false)."
+                ),
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 50,
+                "maximum": 5000,
+                "description": (
+                    "Total evaluation wall-clock budget in milliseconds across all events "
+                    "(default: 2000, range: 50..5000)."
+                ),
+            },
+            "match_timeout_ms": {
+                "type": "integer",
+                "minimum": 25,
+                "maximum": 2000,
+                "description": (
+                    "Per-match timeout in milliseconds for isolated Sigma |re regex execution "
+                    "(default: 250, range: 25..2000)."
                 ),
             },
         },

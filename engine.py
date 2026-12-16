@@ -20,8 +20,16 @@ import ipaddress
 import itertools
 import json
 import math
+import os
+import queue
 import re
+import signal
+import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 MAX_RULE_BYTES = 262_144  # 256 KiB safety bound
@@ -44,6 +52,29 @@ MAX_REGEX_UNBOUNDED_WILDCARDS = 3
 MAX_WILDCARD_LEN = 512
 MAX_EVENT_FIELD_CHARS = 16_384
 MAX_EVENT_FLATTEN_STRINGS = 1024
+
+DEFAULT_REGEX_MATCH_TIMEOUT_MS = 250
+MIN_REGEX_MATCH_TIMEOUT_MS = 25
+MAX_REGEX_MATCH_TIMEOUT_MS = 2000
+
+DEFAULT_EVAL_BUDGET_MS = 2000
+MIN_EVAL_BUDGET_MS = 50
+MAX_EVAL_BUDGET_MS = 5000
+
+MAX_REGEX_TIMEOUTS_PER_EVAL = 3
+
+_WORKER_PATH = Path(__file__).resolve().with_name("_regex_worker.py")
+_SAFE_WORKER_ENV_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+)
 
 MAX_YARA_RULES = 200
 MAX_YARA_STRINGS_PER_RULE = 500
@@ -383,31 +414,31 @@ def _check_regex_safety(pattern: str) -> str | None:
     pos = 0
     unbounded_wildcards = 0
 
-    def parse_quantifier() -> tuple[bool, bool, bool]:
+    def parse_quantifier() -> tuple[bool, bool, bool, bool]:
         """Parse optional quantifier at `pos`.
 
-        Returns `(has_quant, is_repeating, is_unbounded)`.
+        Returns `(has_quant, is_repeating, is_unbounded, allows_zero)`.
         Raises ValueError on unsafe huge repeat bounds.
         """
         nonlocal pos
         if pos >= n:
-            return False, False, False
+            return False, False, False, False
         ch = pattern[pos]
         if ch == "*":
             pos += 1
             if pos < n and pattern[pos] in ("?", "+"):
                 pos += 1
-            return True, True, True
+            return True, True, True, True
         if ch == "+":
             pos += 1
             if pos < n and pattern[pos] in ("?", "+"):
                 pos += 1
-            return True, True, True
+            return True, True, True, False
         if ch == "?":
             pos += 1
             if pos < n and pattern[pos] in ("?", "+"):
                 pos += 1
-            return True, False, False
+            return True, False, False, True
         if ch == "{":
             close = pattern.find("}", pos + 1)
             if close != -1:
@@ -428,8 +459,8 @@ def _check_regex_safety(pattern: str) -> str | None:
                         pos += 1
                     is_rep = hi is None or hi > 1
                     is_unb = hi is None
-                    return True, is_rep, is_unb
-        return False, False, False
+                    return True, is_rep, is_unb, (lo == 0)
+        return False, False, False, False
 
     def parse_char_class() -> tuple[str, str]:
         nonlocal pos
@@ -470,6 +501,7 @@ def _check_regex_safety(pattern: str) -> str | None:
 
         branches: list[list[tuple[tuple[str, str], bool]]] = []
         cur_branch: list[tuple[tuple[str, str], bool]] = []
+        cur_branch_nullable = True
         any_repeating = False
         any_quant = False
         any_nullable_branch = False
@@ -479,10 +511,11 @@ def _check_regex_safety(pattern: str) -> str | None:
             if ch == ")":
                 break
             if ch == "|":
-                if not cur_branch:
+                if not cur_branch or cur_branch_nullable:
                     any_nullable_branch = True
                 branches.append(cur_branch)
                 cur_branch = []
+                cur_branch_nullable = True
                 pos += 1
                 continue
 
@@ -527,6 +560,10 @@ def _check_regex_safety(pattern: str) -> str | None:
                 if pos < n and pattern[pos] == "?":
                     if pattern.startswith("?P=", pos):
                         raise ValueError("Regex named backreferences are not permitted (ReDoS risk).")
+                    if pattern.startswith("?(", pos):
+                        raise ValueError(
+                            "Regex conditional backreferences are not permitted (ReDoS risk)."
+                        )
                     if pattern.startswith(("?=", "?!", "?<=", "?<!"), pos):
                         sub_is_lookaround = True
                         pos += 3 if pattern[pos + 1] == "<" else 2
@@ -559,7 +596,7 @@ def _check_regex_safety(pattern: str) -> str | None:
                 atom = ("lit", ch)
                 pos += 1
 
-            has_q, is_rep, is_unb = parse_quantifier()
+            has_q, is_rep, is_unb, allows_zero = parse_quantifier()
             if has_q:
                 any_quant = True
             if is_rep:
@@ -570,6 +607,14 @@ def _check_regex_safety(pattern: str) -> str | None:
                     raise ValueError(
                         f"Regex contains too many unbounded wildcards (>{MAX_REGEX_UNBOUNDED_WILDCARDS}; ReDoS risk)."
                     )
+
+            atom_nullable = (
+                allows_zero
+                or atom[0] == "anchor"
+                or (atom[0] == "group" and sub_nullable)
+            )
+            if not atom_nullable:
+                cur_branch_nullable = False
 
             if atom[0] == "group":
                 if is_rep:
@@ -612,7 +657,7 @@ def _check_regex_safety(pattern: str) -> str | None:
 
             cur_branch.append((atom, is_unb))
 
-        if not cur_branch:
+        if not cur_branch or cur_branch_nullable:
             any_nullable_branch = True
         branches.append(cur_branch)
         return any_repeating, any_quant, any_nullable_branch, branches
@@ -3781,14 +3826,335 @@ def _lookup_event_field(event: dict[str, Any], field: str) -> Any:
     return _MISSING
 
 
+class _EvalBudgetExceeded(Exception):
+    """Internal control-flow signal raised when evaluation exhausts time or timeout budget."""
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(parsed, hi))
+
+
+def _minimal_worker_env() -> dict[str, str]:
+    """Return a minimal environment for `_regex_worker.py`, stripping all host secrets."""
+    env: dict[str, str] = {"PYTHONUTF8": "1"}
+    for key in _SAFE_WORKER_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    return env
+
+
+def _kill_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate a worker subprocess (and its POSIX process group) and reap it cleanly."""
+    if proc.poll() is None:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _close_pipe(pipe: Any) -> None:
+    if pipe is not None:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+class _RegexWorkerClient:
+    """Lazily spawned, separately terminable stdlib subprocess client for Sigma `|re` matching."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._resp_q: queue.Queue[bytes | None] | None = None
+        self._reader: threading.Thread | None = None
+
+    @staticmethod
+    def _reader_loop(stream: Any, out_q: queue.Queue[bytes | None]) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                out_q.put(None)
+            except Exception:
+                pass
+
+    def _spawn(self) -> bool:
+        self._kill_and_cleanup()
+        try:
+            proc: subprocess.Popen[bytes] = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(_WORKER_PATH)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_minimal_worker_env(),
+                close_fds=True,
+                start_new_session=(os.name != "nt"),
+            )
+        except OSError:
+            return False
+
+        if proc.stdin is None or proc.stdout is None:
+            _kill_and_reap_process(proc)
+            _close_pipe(proc.stdin)
+            _close_pipe(proc.stdout)
+            return False
+
+        resp_q: queue.Queue[bytes | None] = queue.Queue()
+        reader = threading.Thread(
+            target=self._reader_loop,
+            args=(proc.stdout, resp_q),
+            daemon=True,
+            name="threat-rules-regex-reader",
+        )
+        reader.start()
+
+        self._proc = proc
+        self._resp_q = resp_q
+        self._reader = reader
+        return True
+
+    def _kill_and_cleanup(self) -> None:
+        proc = self._proc
+        reader = self._reader
+        self._proc = None
+        self._resp_q = None
+        self._reader = None
+        if proc is None:
+            return
+        _kill_and_reap_process(proc)
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=0.5)
+        _close_pipe(proc.stdin)
+        _close_pipe(proc.stdout)
+
+    def search(self, pattern: str, flags: int, text: str, wait_s: float) -> tuple[bool, str]:
+        """Run `re.search(pattern, text, flags)` in the isolated worker within `wait_s` seconds.
+
+        Returns `(matched, status)` where `status` is one of:
+          - `"ok"`: match completed within timeout
+          - `"timeout"`: exceeded `wait_s`; worker has been killed and reaped
+          - `"regex_error"`: pattern failed to compile in worker
+          - `"worker_error"`: worker could not start or exited unexpectedly
+        """
+        if wait_s <= 0.0:
+            return False, "timeout"
+
+        call_deadline = time.monotonic() + wait_s
+        req_bytes = (
+            json.dumps(
+                {"pattern": pattern, "flags": flags, "text": text},
+                ensure_ascii=True,
+            )
+            + "\n"
+        ).encode("ascii")
+
+        for attempt in range(2):
+            if self._proc is None or self._proc.poll() is not None:
+                if not self._spawn():
+                    return False, "worker_error"
+            proc = self._proc
+            resp_q = self._resp_q
+            if proc is None or proc.stdin is None or resp_q is None:
+                return False, "worker_error"
+            try:
+                proc.stdin.write(req_bytes)
+                proc.stdin.flush()
+                break
+            except (BrokenPipeError, OSError):
+                self._kill_and_cleanup()
+                if attempt == 1:
+                    return False, "worker_error"
+                if time.monotonic() >= call_deadline:
+                    return False, "timeout"
+
+        rem_s = call_deadline - time.monotonic()
+        if rem_s <= 0.0:
+            self._kill_and_cleanup()
+            return False, "timeout"
+
+        assert self._resp_q is not None
+        try:
+            raw_resp = self._resp_q.get(timeout=rem_s)
+        except queue.Empty:
+            self._kill_and_cleanup()
+            return False, "timeout"
+
+        if raw_resp is None:
+            self._kill_and_cleanup()
+            return False, "worker_error"
+
+        try:
+            resp = json.loads(raw_resp.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, TypeError):
+            self._kill_and_cleanup()
+            return False, "worker_error"
+
+        if not isinstance(resp, dict):
+            self._kill_and_cleanup()
+            return False, "worker_error"
+        if resp.get("ok") is True:
+            return bool(resp.get("matched", False)), "ok"
+        return False, "regex_error"
+
+    def close(self) -> None:
+        """Gracefully shut down the worker on EOF, force-killing and reaping if needed."""
+        proc = self._proc
+        reader = self._reader
+        self._proc = None
+        self._resp_q = None
+        self._reader = None
+        if proc is None:
+            return
+        _close_pipe(proc.stdin)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                _kill_and_reap_process(proc)
+        else:
+            try:
+                proc.wait(timeout=0.2)
+            except Exception:
+                pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=0.5)
+        _close_pipe(proc.stdout)
+
+
+class _EvalContext:
+    """Tracks per-evaluation wall-clock budget, regex timeouts, and lazy regex worker."""
+
+    def __init__(
+        self,
+        *,
+        budget_ms: int = DEFAULT_EVAL_BUDGET_MS,
+        match_timeout_ms: int = DEFAULT_REGEX_MATCH_TIMEOUT_MS,
+    ) -> None:
+        self.budget_ms = _clamp_int(
+            budget_ms, DEFAULT_EVAL_BUDGET_MS, MIN_EVAL_BUDGET_MS, MAX_EVAL_BUDGET_MS
+        )
+        raw_match_ms = _clamp_int(
+            match_timeout_ms,
+            DEFAULT_REGEX_MATCH_TIMEOUT_MS,
+            MIN_REGEX_MATCH_TIMEOUT_MS,
+            MAX_REGEX_MATCH_TIMEOUT_MS,
+        )
+        self.match_timeout_ms = min(raw_match_ms, self.budget_ms)
+        self.started = time.monotonic()
+        self.deadline = self.started + (self.budget_ms / 1000.0)
+        self.budget_exceeded = False
+        self.budget_reason: str | None = None
+        self.regex_timeouts = 0
+        self.timed_out_patterns: set[tuple[str, int]] = set()
+        self.warnings: list[str] = []
+        self._worker = _RegexWorkerClient()
+
+    def elapsed_ms(self) -> float:
+        return round((time.monotonic() - self.started) * 1000.0, 2)
+
+    def remaining_s(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def check_budget(self) -> None:
+        if self.budget_exceeded:
+            raise _EvalBudgetExceeded()
+        if time.monotonic() >= self.deadline:
+            self.budget_exceeded = True
+            self.budget_reason = "wall_clock"
+            raise _EvalBudgetExceeded()
+
+    def regex_search(self, pattern: str, flags: int, text: str) -> bool:
+        self.check_budget()
+        safe_flags = flags & (re.IGNORECASE | re.MULTILINE | re.DOTALL)
+        key = (pattern, safe_flags)
+        if key in self.timed_out_patterns:
+            return False
+
+        rem_s = self.remaining_s()
+        if rem_s <= 0.0:
+            self.budget_exceeded = True
+            self.budget_reason = "wall_clock"
+            raise _EvalBudgetExceeded()
+
+        wait_s = min(self.match_timeout_ms / 1000.0, rem_s)
+        matched, status = self._worker.search(pattern, safe_flags, text, wait_s)
+        if status == "ok":
+            return matched
+        if status == "timeout":
+            self.regex_timeouts += 1
+            self.timed_out_patterns.add(key)
+            eff_ms = max(1, int(round(wait_s * 1000.0)))
+            self.warnings.append(
+                f"Regex match timed out after {eff_ms} ms for pattern {pattern[:64]!r}; "
+                "pattern skipped for remaining events in this evaluation."
+            )
+            if self.remaining_s() <= 0.0:
+                self.budget_exceeded = True
+                self.budget_reason = "wall_clock"
+                raise _EvalBudgetExceeded()
+            if self.regex_timeouts >= MAX_REGEX_TIMEOUTS_PER_EVAL:
+                self.budget_exceeded = True
+                self.budget_reason = "max_regex_timeouts"
+                raise _EvalBudgetExceeded()
+            return False
+        if status == "worker_error":
+            self.warnings.append(
+                f"Isolated regex worker exited unexpectedly while evaluating pattern {pattern[:64]!r}."
+            )
+            return False
+        return False
+
+    def close(self) -> None:
+        self._worker.close()
+
+
 def _match_scalar_predicate(
-    field_val: Any, target: Any, mods: set[str], _depth: int = 0
+    field_val: Any,
+    target: Any,
+    mods: set[str],
+    _depth: int = 0,
+    _ctx: _EvalContext | None = None,
 ) -> bool:
+    if _ctx is not None:
+        _ctx.check_budget()
     if _depth > MAX_YAML_DEPTH:
         return False
     if isinstance(field_val, list):
         return any(
-            _match_scalar_predicate(elem, target, mods, _depth + 1) for elem in field_val
+            _match_scalar_predicate(elem, target, mods, _depth + 1, _ctx)
+            for elem in field_val
         )
 
     if target is None:
@@ -3839,10 +4205,16 @@ def _match_scalar_predicate(
             flags |= re.MULTILINE
         if "s" in mods:
             flags |= re.DOTALL
+        bounded_text = s_val[:MAX_EVENT_FIELD_CHARS]
+        if _ctx is not None:
+            return _ctx.regex_search(s_tgt, flags, bounded_text)
+        standalone_ctx = _EvalContext()
         try:
-            return re.search(s_tgt, s_val[:MAX_EVENT_FIELD_CHARS], flags=flags) is not None
-        except re.error:
+            return standalone_ctx.regex_search(s_tgt, flags, bounded_text)
+        except _EvalBudgetExceeded:
             return False
+        finally:
+            standalone_ctx.close()
 
     if "contains" in mods:
         return (s_tgt in s_val) if cased else (s_tgt.lower() in s_val.lower())
@@ -3874,7 +4246,14 @@ def _match_scalar_predicate(
     return (s_val == s_tgt) if cased else (s_val.lower() == s_tgt.lower())
 
 
-def _eval_field_predicate(event: dict[str, Any], raw_key: str, expected: Any) -> bool:
+def _eval_field_predicate(
+    event: dict[str, Any],
+    raw_key: str,
+    expected: Any,
+    _ctx: _EvalContext | None = None,
+) -> bool:
+    if _ctx is not None:
+        _ctx.check_budget()
     parts = str(raw_key).split("|")
     field = parts[0]
     mods = {m.lower() for m in parts[1:] if m}
@@ -3894,10 +4273,10 @@ def _eval_field_predicate(event: dict[str, Any], raw_key: str, expected: Any) ->
         if not expected:
             return False
         if "all" in mods:
-            return all(_match_scalar_predicate(val, item, mods) for item in expected)
-        return any(_match_scalar_predicate(val, item, mods) for item in expected)
+            return all(_match_scalar_predicate(val, item, mods, 0, _ctx) for item in expected)
+        return any(_match_scalar_predicate(val, item, mods, 0, _ctx) for item in expected)
 
-    return _match_scalar_predicate(val, expected, mods)
+    return _match_scalar_predicate(val, expected, mods, 0, _ctx)
 
 
 def _flatten_event_strings(
@@ -3922,20 +4301,28 @@ def _flatten_event_strings(
     return _out
 
 
-def _eval_selection(event: dict[str, Any], sel_value: Any) -> bool:
+def _eval_selection(
+    event: dict[str, Any],
+    sel_value: Any,
+    _ctx: _EvalContext | None = None,
+) -> bool:
+    if _ctx is not None:
+        _ctx.check_budget()
     if isinstance(sel_value, dict):
         if not sel_value:
             return False
-        return all(_eval_field_predicate(event, k, v) for k, v in sel_value.items())
+        return all(_eval_field_predicate(event, k, v, _ctx) for k, v in sel_value.items())
     if isinstance(sel_value, list):
         if not sel_value:
             return False
         if all(isinstance(item, dict) for item in sel_value):
-            return any(_eval_selection(event, item) for item in sel_value)
+            return any(_eval_selection(event, item, _ctx) for item in sel_value)
         haystacks = [s.lower() for s in _flatten_event_strings(event)]
         for item in sel_value:
+            if _ctx is not None:
+                _ctx.check_budget()
             if isinstance(item, dict):
-                if _eval_selection(event, item):
+                if _eval_selection(event, item, _ctx):
                     return True
             else:
                 needle = str(item).lower()
@@ -3996,6 +4383,8 @@ def eval_sigma_events(
     events: Any,
     *,
     max_events: int = DEFAULT_MAX_EVENTS,
+    timeout_ms: int = DEFAULT_EVAL_BUDGET_MS,
+    match_timeout_ms: int = DEFAULT_REGEX_MATCH_TIMEOUT_MS,
 ) -> dict[str, Any]:
     """Evaluate a Sigma rule offline against structured JSON log events."""
     if not isinstance(events, list):
@@ -4050,31 +4439,66 @@ def eval_sigma_events(
     matched_indices: list[int] = []
     matches: list[dict[str, Any]] = []
     skipped_non_dicts = 0
+    evaluated_events = 0
+    processed_entries = 0
     detection_fields = _collect_detection_fields(detection, selection_names)
     seen_fields: set[str] = set()
 
-    for idx, ev in enumerate(slice_events):
-        if not isinstance(ev, dict):
-            skipped_non_dicts += 1
-            continue
-        for field in detection_fields:
-            if field not in seen_fields and _lookup_event_field(ev, field) is not _MISSING:
-                seen_fields.add(field)
-        sel_results = {name: _eval_selection(ev, detection[name]) for name in selection_names}
-        is_match = any(_eval_ast(ast, sel_results, selection_names) for ast in asts)
-        if is_match:
-            matched_indices.append(idx)
-            matches.append(
-                {
-                    "index": idx,
-                    "matched_selections": [name for name, hit in sel_results.items() if hit],
+    ctx = _EvalContext(budget_ms=timeout_ms, match_timeout_ms=match_timeout_ms)
+    try:
+        for idx, ev in enumerate(slice_events):
+            try:
+                ctx.check_budget()
+            except _EvalBudgetExceeded:
+                break
+            if not isinstance(ev, dict):
+                skipped_non_dicts += 1
+                processed_entries += 1
+                continue
+            try:
+                sel_results = {
+                    name: _eval_selection(ev, detection[name], ctx)
+                    for name in selection_names
                 }
-            )
+            except _EvalBudgetExceeded:
+                break
+            for field in detection_fields:
+                if field not in seen_fields and _lookup_event_field(ev, field) is not _MISSING:
+                    seen_fields.add(field)
+            is_match = any(_eval_ast(ast, sel_results, selection_names) for ast in asts)
+            if is_match:
+                matched_indices.append(idx)
+                matches.append(
+                    {
+                        "index": idx,
+                        "matched_selections": [name for name, hit in sel_results.items() if hit],
+                    }
+                )
+            evaluated_events += 1
+            processed_entries += 1
+    finally:
+        ctx.close()
 
+    skipped_events = len(slice_events) - processed_entries
     unseen_fields = sorted(f for f in detection_fields if f not in seen_fields)
 
     if skipped_non_dicts:
         warnings.append(f"Skipped {skipped_non_dicts} non-object entry(ies) in events array.")
+    warnings.extend(ctx.warnings)
+    if ctx.budget_exceeded:
+        if ctx.budget_reason == "max_regex_timeouts":
+            warnings.append(
+                f"Evaluation stopped after {ctx.regex_timeouts} regex timeout(s) "
+                f"(limit: {MAX_REGEX_TIMEOUTS_PER_EVAL}); evaluated {evaluated_events} event(s), "
+                f"skipped {skipped_events} event(s)."
+            )
+        else:
+            warnings.append(
+                f"Total evaluation budget ({ctx.budget_ms} ms) exceeded; "
+                f"evaluated {evaluated_events} event(s), skipped {skipped_events} event(s)."
+            )
+
+    timed_out = bool(ctx.regex_timeouts > 0 or ctx.budget_exceeded)
 
     return {
         "ok": True,
@@ -4086,7 +4510,9 @@ def eval_sigma_events(
             "tags": rule.get("tags") or [],
             "logsource": rule.get("logsource") or {},
         },
-        "evaluated_count": len(slice_events) - skipped_non_dicts,
+        "evaluated_count": evaluated_events,
+        "evaluated_events": evaluated_events,
+        "skipped_events": skipped_events,
         "total_submitted": total_submitted,
         "max_events_per_eval": safe_cap,
         "truncated": truncated,
@@ -4094,5 +4520,11 @@ def eval_sigma_events(
         "matched_indices": matched_indices,
         "matches": matches,
         "unseen_fields": unseen_fields,
+        "timed_out": timed_out,
+        "budget_exceeded": ctx.budget_exceeded,
+        "regex_timeouts": ctx.regex_timeouts,
+        "budget_ms": ctx.budget_ms,
+        "match_timeout_ms": ctx.match_timeout_ms,
+        "elapsed_ms": ctx.elapsed_ms(),
         "warnings": warnings,
     }

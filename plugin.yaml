@@ -1,5 +1,5 @@
 name: threat-rules
-version: 1.1.0
+version: 1.2.0
 manifest_version: 2
 api_version: 1
 description: Offline YARA/YARA-X and Sigma threat detection rule validator, SIEM query translator (Splunk SPL, Microsoft Sentinel KQL, Elastic Lucene, grep), and structured log event evaluator with opt-in local IOC watch observer.

@@ -4,15 +4,16 @@
 
 | Version | Supported |
 |---|---|
-| `1.1.x` | Yes |
-| `1.0.x` | Security fixes via upgrade to `1.1.x` |
+| `1.2.x` | Yes |
+| `1.1.x` | Security fixes via upgrade to `1.2.x` |
+| `1.0.x` | Security fixes via upgrade to `1.2.x` |
 
 ## Security Architecture & Threat Model
 
 `hermes-threat-rules` is designed strictly for **offline static validation, deterministic SIEM query translation, and bounded structured log evaluation**:
 
 - **Zero network calls:** No outbound HTTP, DNS, socket, or RPC calls exist anywhere in the codebase (`requires_env: []`).
-- **Zero binary or malware execution:** The plugin operates purely on rule text and JSON event dictionaries in memory. It never spawns subprocesses, never executes binaries or scripts, and never invokes `eval`, `exec`, `pickle`, or dynamic code loading on untrusted inputs.
+- **Zero binary or malware execution:** The plugin operates purely on rule text and JSON event dictionaries in memory. It never executes user binaries, malware samples, or shell commands, and never invokes `eval`, `exec`, `pickle`, or dynamic code loading on untrusted inputs. When `threat_eval_events` evaluates a Sigma `|re` predicate, regex matching runs out-of-process in a short-lived local isolated Python worker (`python -I -B _regex_worker.py`, stdlib-only `json`/`re`/`sys`, zero network calls, zero file I/O) started with a minimal scrubbed environment (forwarding only `PATH`, locale, temp dir, and Windows system variables; stripping all host credentials and secrets) so catastrophic backtracking can be terminated immediately without stalling the Hermes gateway. Non-`|re` evaluations and all other tools spawn zero subprocesses.
 - **Zero third-party dependencies:** Runtime uses Python 3.10+ standard library modules only (`hermes_yaml` and `hermes_constants` are optional host imports wrapped in `ImportError` fallbacks).
 
 ### Adversarial & Resource-Exhaustion Bounds
@@ -29,7 +30,8 @@ All untrusted rule and log inputs are bounded before parsing or evaluation:
   - Static ReDoS risk linting (`REDOS_RISK_REGEX`) on regex strings.
 - **Sigma evaluation & translation bounds:**
   - Maximum `256` selections, `32` condition expressions, `8,192` condition chars, `1,024` condition tokens, and `32` nested parentheses/`not` depth.
-  - Static stdlib ReDoS analyzer rejects nested repeating quantifiers, overlapping quantified alternations, backreferences, quantified lookarounds, and excessive repeat counts (`UNSAFE_SIGMA_REGEX`) across validation, translation, and evaluation.
+  - Static stdlib ReDoS pre-filter rejects nested repeating quantifiers, overlapping quantified alternations, nullable quantified branches, numeric/named/conditional backreferences, quantified lookarounds, and excessive repeat counts (`UNSAFE_SIGMA_REGEX`) across validation, translation, and evaluation.
+  - Hard execution-time bounds on `eval_sigma_events`: tool-supplied `|re` patterns never execute `re.search` inside the Hermes gateway process. Matching runs in the lazily spawned `_regex_worker.py` subprocess under a per-match hard timeout (`match_timeout_ms`, default `250 ms`, range `25..2000 ms`) and a total wall-clock evaluation budget (`timeout_ms`, default `2000 ms`, range `50..5000 ms`) checked before every event (including non-`|re` rules) and every regex match, with a cap of `MAX_REGEX_TIMEOUTS_PER_EVAL = 3`. On timeout, the worker process group is immediately terminated (`SIGKILL` on POSIX / `kill()` on Windows) and reaped, and the timed-out `(pattern, flags)` pair is cached so it is never retried on subsequent events in the same evaluation.
   - Iterative O(`|text| * |pattern|`) Sigma wildcard matcher prevents exponential backtracking on dense `*`/`?` wildcards.
   - Combinatorial guard prevents OOM expansion on high-arity `N of selection*` quantifiers during SIEM translation.
   - Event evaluation caps at `max_events_per_eval` (default `500`, hard cap `5,000`), field comparison slices at `16,384` chars, and flattened keyword scans cap at `1,024` strings per event.
@@ -48,7 +50,7 @@ All untrusted rule and log inputs are bounded before parsing or evaluation:
 
 - **Rule 11 (Host Isolation & Official API Surface):** Uses only official `PluginContext` methods (`register_tool`, `register_hook`, `register_command`, `register_skill`, `get_config`, `redact_text`, `on_unload`) guarded for minimal test contexts. Never monkeypatches Hermes internals or registers unofficial CLI/session hooks. Maintains `isolation.verdict == "host"` and `host_ready == true`.
 - **Rule 12 (Credential Hygiene & Passive Hook Posture):** Declares `requires_env: []`, never reads `.env` or `auth.json`, redacts sensitive values prior to matching or persistence, skips its own tools in `post_tool_call`, never blocks tool execution, and never mutates tool results.
-- **Rule 13 (Transparent Disclosures):** All hooks (`post_tool_call`, opt-in and disabled by default), configuration keys (`passive_ioc_watch`, `max_events_per_eval`), local data paths (`<HERMES_HOME>/plugin-data/threat-rules/`), and resource bounds are explicitly declared in `plugin.yaml`, `README.md`, and this document.
+- **Rule 13 (Transparent Disclosures):** All hooks (`post_tool_call`, opt-in and disabled by default), configuration keys (`passive_ioc_watch`, `max_events_per_eval`), local data paths (`<HERMES_HOME>/plugin-data/threat-rules/`), the isolated local Python regex worker subprocess (`_regex_worker.py`, spawned only for Sigma `|re` evaluation with scrubbed environment and hard kill on timeout), and resource/time bounds are explicitly declared in `plugin.yaml`, `README.md`, and this document.
 - **Rule 17 (No Binary/Bytecode Payloads):** No compiled binaries, archives, or `.pyc`/`.pyo` bytecode files are committed; verified in CI and via `scan_plugin_payloads.py`.
 
 ## Responsible Disclosure

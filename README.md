@@ -1,4 +1,4 @@
-# Hermes Threat Rules (`threat-rules`) — v1.1.0
+# Hermes Threat Rules (`threat-rules`) — v1.2.0
 
 ![Threat Rules Hermes Plugin Banner](docs/banner.png)
 
@@ -25,7 +25,7 @@ hermes plugins install /path/to/hermes-threat-rules
 | `threat_validate_yara` | Structurally validate and lint YARA / YARA-X rules: rule headers, modifiers, tags, balanced braces, `meta:`, `strings:`, `condition:`, hex byte patterns & jump bounds, regex syntax & ReDoS risk warnings, undefined/unused string references, `<4`-byte and unbounded `.*` performance lints, plus YARA-X strictness lints (duplicate string modifier errors, standard YARA/YARA-X module import checks including `vt`, and reserved-keyword rule name errors). |
 | `threat_validate_sigma` | Validate Sigma rules (YAML string or JSON object) for required fields (`title`, `logsource`, `detection.condition`), UUID `id`, `status`, `level`, MITRE ATT&CK `tags` with structured `mitre_attack` (`{"tactics": [...], "techniques": [...]}`) extraction, condition selection references & depth bounds, `|cidr`/`|gt`/`|exists` typing, and ReDoS-safe `|re` regexes. |
 | `threat_sigma_translate` | Deterministically translate a Sigma rule offline into `splunk` (SPL, including `cidrmatch`), `kql` (Microsoft Sentinel/Defender KQL, including `ipv4_is_in_range`/`ipv6_is_in_range`), `lucene` (Elastic/OpenSearch), or `grep` (extended regex summary). |
-| `threat_eval_events` | Evaluate a Sigma rule offline against an array of structured JSON log event objects with full boolean logic (`and`, `or`, `not`, parentheses, `1 of selection*`, `all of them`), field modifiers (`|contains`, `|startswith`, `|endswith`, `|all`, `|re`, `|cased`, `|exists`, `|cidr`, `|gt`/`|gte`/`|lt`/`|lte`), and field-coverage blind-spot reporting (`unseen_fields`). |
+| `threat_eval_events` | Evaluate a Sigma rule offline against an array of structured JSON log event objects with full boolean logic (`and`, `or`, `not`, parentheses, `1 of selection*`, `all of them`), field modifiers (`|contains`, `|startswith`, `|endswith`, `|all`, `|re`, `|cased`, `|exists`, `|cidr`, `|gt`/`|gte`/`|lt`/`|lte`), optional wall-clock total budget (`timeout_ms`) and per-match regex timeout (`match_timeout_ms`) executed in a separately terminable isolated worker for `|re`, and field-coverage blind-spot reporting (`unseen_fields`). |
 
 ### YARA-X Strictness Lints (`threat_validate_yara`)
 
@@ -49,9 +49,13 @@ hermes plugins install /path/to/hermes-threat-rules
 - Recognizes `attack.<tactic>` (normalizing underscores to hyphens, e.g., `attack.defense_evasion` -> `defense-evasion`), `attack.tNNNN` (`T1059`), and sub-techniques `attack.tNNNN.NNN` (`T1059.001`).
 - Output arrays are deduplicated and sorted; invalid tags produce validation errors and are excluded.
 
-### Field-Coverage Blind-Spot Reporting (`threat_eval_events`)
+### Field-Coverage Blind-Spot Reporting & Bounded Evaluation (`threat_eval_events`)
 
-`threat_eval_events` returns `"unseen_fields"`: a sorted list of Sigma detection field names referenced across the rule's selections that did not appear in any evaluated event (accounting for direct keys, dot-nested paths, and case-insensitive flat matches). This immediately highlights telemetry schema mismatches or missing fields during offline rule testing.
+- **`unseen_fields`**: sorted list of Sigma detection field names referenced across the rule's selections that did not appear in any evaluated event (accounting for direct keys, dot-nested paths, and case-insensitive flat matches). This highlights telemetry schema mismatches or missing fields during offline rule testing.
+- **Per-match regex timeout & total evaluation budget**:
+  - Optional tool parameters `timeout_ms` (total wall-clock budget across all events; default `2000`, range `50`–`5000`) and `match_timeout_ms` (per-match timeout for Sigma `|re`; default `250`, range `25`–`2000`).
+  - `|re` matching never executes inside the Hermes gateway process; it lazily spawns a short-lived local isolated Python worker (`python -I -B _regex_worker.py`) with a minimal scrubbed environment and kills/reaps the worker process group immediately on timeout. Non-`|re` rules spawn zero subprocesses.
+  - Responses include structured budget telemetry: `timed_out`, `budget_exceeded`, `regex_timeouts`, `evaluated_events`, `skipped_events`, `budget_ms`, `match_timeout_ms`, and `elapsed_ms`.
 
 ## Hook (`provides_hooks`)
 
@@ -161,8 +165,8 @@ All tool handlers return a JSON envelope (`{"ok": true, ...}` or `{"ok": false, 
   - Reads `<HERMES_HOME>/plugin-data/threat-rules/watchlist.json` (max 128 KiB, up to 500 keywords, `O_NOFOLLOW`).
   - On a keyword match, updates `<HERMES_HOME>/plugin-data/threat-rules/matches.json` via atomic temporary-file replacement (`0o600` permissions) coordinated with an in-process lock and POSIX advisory lock file `<HERMES_HOME>/plugin-data/threat-rules/.matches.lock` (`0o600`).
   - Refuses symlinks on `plugin-data`, `plugin-data/threat-rules`, and all state files before reading or writing. Never writes into the plugin installation directory.
-- **Adversarial & DoS bounds:** Enforces input byte limits (256 KiB), YAML anchor/alias/merge-key rejection (blocking YAML alias expansion bombs), nesting/node caps, Sigma condition parenthesis/`not` depth caps (`32`), static ReDoS rejection on Sigma `|re` patterns, linear-time wildcard matching, and `max_events_per_eval` capping (`default: 500`, `max: 5000`).
-- **Approval & execution posture:** Purely analytical and observational. Never auto-approves actions, never blocks tool execution, never hangs unattended runs, and never spawns subprocesses or executes binaries/samples.
+- **Adversarial & DoS bounds:** Enforces input byte limits (256 KiB), YAML anchor/alias/merge-key rejection (blocking YAML alias expansion bombs), nesting/node caps, Sigma condition parenthesis/`not` depth caps (`32`), static ReDoS pre-filtering on Sigma `|re` patterns, linear-time wildcard matching, `max_events_per_eval` capping (`default: 500`, `max: 5000`), a total evaluation wall-clock budget across all events (`timeout_ms`, default `2000 ms`, range `50..5000 ms`), and per-match hard timeouts (`match_timeout_ms`, default `250 ms`, range `25..2000 ms`, max `3` regex timeouts per evaluation) inside a separately terminable local isolated Python worker (`_regex_worker.py`).
+- **Subprocess & execution posture:** Purely analytical and observational. Never auto-approves actions, never blocks tool execution, never hangs unattended runs, and never executes user binaries, malware samples, or shell commands (`shell=False`). The sole subprocess is a short-lived local isolated Python regex worker (`python -I -B _regex_worker.py`, stdlib-only `json`/`re`/`sys`, zero network or file I/O, minimal scrubbed environment stripping all host credentials/secrets) lazily spawned only when `threat_eval_events` evaluates a Sigma `|re` predicate, terminated (`SIGKILL` process group on POSIX / `kill()` on Windows) and reaped immediately on timeout, and closed on evaluation exit. Non-`|re` evaluations and all other tools spawn zero subprocesses.
 - **Dependencies & isolation:** Python 3.10+ standard library only (`none declared` in packaging), host-isolation compatible (`isolation.verdict == "host"`).
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture, Rule 11/12/13 disclosures, and vulnerability reporting instructions, and [CHANGELOG.md](CHANGELOG.md) for release history.
